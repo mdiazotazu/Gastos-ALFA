@@ -1,0 +1,2 @@
+[console_scripts]
+gastos-bot = gastos_bot.main:main

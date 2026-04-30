@@ -1,0 +1,74 @@
+Metadata-Version: 2.4
+Name: gastos-telegram-bot
+Version: 0.1.0
+Summary: Bot de Telegram para registrar gastos con OCR y transcripcion
+Requires-Python: >=3.11
+Description-Content-Type: text/markdown
+Requires-Dist: python-telegram-bot==21.6
+Requires-Dist: python-dotenv==1.0.1
+Requires-Dist: openai<2,>=1.0.0
+Requires-Dist: Pillow==10.4.0
+Requires-Dist: pytesseract==0.3.13
+Requires-Dist: vosk==0.3.45
+Requires-Dist: pydub==0.25.1
+Requires-Dist: dateparser==1.2.0
+
+# Gastos Telegram Bot
+
+Bot de Telegram en Python para registrar gastos desde texto, fotos y audios.
+
+## Funciona con
+- Telegram Bot API
+- SQLite local
+- OCR automático para imágenes
+- Transcripción automática para audios
+- OpenAI como extractor principal de fotos
+
+## Campos guardados
+- fecha
+- importe
+- categoria
+- moneda
+- nota
+
+## Requisitos
+- Python 3.11+
+- Un bot de Telegram y su token
+- Una API key de OpenAI si querés usar extracción con IA
+- Tesseract OCR instalado en Windows para fotos, o ruta configurada en `TESSERACT_CMD`
+- FFmpeg instalado para convertir audios
+- Un modelo de Vosk para español en `models/vosk-model-small-es-0.42`
+- Archivo `spa.traineddata` en `tessdata/`
+
+## Configuración rápida
+1. Copia `.env.example` a `.env`
+2. Completa `TELEGRAM_BOT_TOKEN` y `OPENAI_API_KEY`
+3. Instala el proyecto: `pip install -e .`
+4. Ejecuta: `gastos-bot`
+
+## Arranque rápido
+También puedes abrir `iniciar-bot.bat` con doble clic para levantar el bot sin escribir comandos.
+
+## Audio
+Descarga un modelo español de Vosk y colócalo en:
+
+`models/vosk-model-small-es-0.42`
+
+Si usas otra ruta, cambia `VOSK_MODEL_PATH` en `.env`.
+
+## OCR
+Si Tesseract no está en el PATH, configura la ruta en `.env`:
+
+`TESSERACT_CMD=C:\Program Files\Tesseract-OCR\tesseract.exe`
+
+Si no quieres depender del PATH, el bot ya usa `tessdata/` del proyecto por defecto.
+
+## OpenAI
+El extractor principal de fotos usa OpenAI. Si la confianza es baja, el bot no guarda el gasto y te pide confirmación.
+
+## Comandos
+- `/start` inicia el bot
+- `/help` muestra ayuda
+- `/health` valida configuración
+- `/list` lista los últimos gastos
+- `/stats` muestra un resumen rápido
