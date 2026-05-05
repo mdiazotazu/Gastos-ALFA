@@ -154,11 +154,27 @@ class ExpenseStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def get_latest_expense_month(self) -> tuple[int, int] | None:
+        with self._connect() as conn:
+            value = conn.execute(
+                "SELECT MAX(substr(expense_date, 1, 7)) AS value FROM expenses"
+            ).fetchone()["value"]
+        if not value:
+            return None
+        year, month = str(value).split("-", maxsplit=1)
+        return int(year), int(month)
+
     def delete_expense(self, expense_id: int) -> bool:
         with self._connect() as conn:
             cursor = conn.execute("DELETE FROM expenses WHERE id = ?", (expense_id,))
             conn.commit()
             return cursor.rowcount > 0
+
+    def delete_all_expenses(self) -> int:
+        with self._connect() as conn:
+            cursor = conn.execute("DELETE FROM expenses")
+            conn.commit()
+            return int(cursor.rowcount)
 
     def stats(self) -> dict[str, Any]:
         with self._connect() as conn:

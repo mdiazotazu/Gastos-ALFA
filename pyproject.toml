@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "gastos-telegram-bot"
 version = "0.1.0"
-description = "Bot de Telegram para registrar gastos con OCR y transcripcion"
+description = "Bot de Telegram para registrar gastos con OpenAI y SQLite"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -13,10 +13,13 @@ dependencies = [
   "python-dotenv==1.0.1",
   "openai>=1.0.0,<2",
   "Pillow==10.4.0",
-  "pytesseract==0.3.13",
-  "vosk==0.3.45",
-  "pydub==0.25.1",
   "dateparser==1.2.0",
+  "openpyxl==3.1.5",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest==8.3.3",
 ]
 
 [project.scripts]

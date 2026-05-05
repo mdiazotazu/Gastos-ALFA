@@ -14,6 +14,7 @@ from telegram import InputFile
 from telegram.ext import Application, ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
 
 from .config import Settings
+from .exporting import build_month_xlsx
 from .openai_extractor import OpenAIExtractionError, extract_expense_from_image, extract_expense_from_text
 from .models import ExpenseDraft
 from .storage import ExpenseStore
@@ -38,6 +39,8 @@ def build_application(settings: Settings, store: ExpenseStore) -> Application:
     application.add_handler(CommandHandler("last", last_command))
     application.add_handler(CommandHandler("edit", edit_command))
     application.add_handler(CommandHandler("delete", delete_command))
+    application.add_handler(CommandHandler("deleteall", delete_all_command))
+    application.add_handler(CommandHandler("clearall", delete_all_command))
     application.add_handler(CommandHandler("today", today_command))
     application.add_handler(CommandHandler("month", month_command))
     application.add_handler(CommandHandler("list", list_command))
@@ -61,13 +64,16 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text(
         "Comandos:\n"
         "/help - muestra esta ayuda\n"
-        "/search #id - devuelve la imagen del gasto\n"
+        "/search #id - devuelve el medio del gasto\n"
         "/show #id - muestra los datos del gasto\n"
         "/last - muestra el último gasto\n"
         "/edit #id - edita un gasto guardado\n"
         "/delete #id - elimina un gasto guardado\n"
+        "/deleteall - elimina todos los gastos guardados\n"
         "/today - resumen de gastos de hoy\n"
-        "/month - resumen del mes\n"
+        "/month - Resumen del mes actual y generacion de Excel\n"
+        "/month MM-AAAA - Resumen del mes indicado y generacion de Excel - Ej: /month 04-2026\n"
+        "/month last - Resumen del ultimo mes y generacion de Excel\n"
         "/list - lista los últimos gastos\n"
         "/stats - muestra conteo y total\n\n"
         "También podés enviar texto, foto o audio."
@@ -100,7 +106,7 @@ async def list_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     lines = ["Últimos gastos:"]
     for row in rows:
         lines.append(
-            f"#{row['id']} {row.get('responsable') or '-'} | {row['expense_date']} | {format_amount(row['amount'])} {row['currency']} | {row['category']} | {row['note'] or '-'}"
+            f"#{row['id']} {row.get('responsable') or '-'} | {row['expense_date']} | {format_amount(row['amount'])} | {row['category']} | {row['note'] or '-'}"
         )
     await update.message.reply_text("\n".join(lines))
 
@@ -206,6 +212,23 @@ async def delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await update.message.reply_text(f"Eliminado #{expense_id}")
 
 
+async def delete_all_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    store: ExpenseStore = context.application.bot_data["store"]
+    stats = store.stats()
+    if stats["count"] == 0:
+        await update.message.reply_text("No hay gastos guardados para eliminar.")
+        return
+
+    context.user_data["pending_delete_all"] = True
+    await update.message.reply_text(
+        "Vas a eliminar todos los gastos guardados.\n"
+        f"Cantidad: {stats['count']}\n"
+        f"Total: {format_amount(stats['amount'])}\n\n"
+        "Para confirmar, escribí exactamente: BORRAR TODO\n"
+        "Para cancelar, escribí: cancelar"
+    )
+
+
 async def today_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     store: ExpenseStore = context.application.bot_data["store"]
     today = date.today()
@@ -215,14 +238,32 @@ async def today_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 async def month_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     store: ExpenseStore = context.application.bot_data["store"]
-    now = date.today()
-    rows = store.list_expenses_for_month(now.year, now.month)
-    await update.message.reply_text(format_summary("Gastos del mes", now.strftime("%m/%Y"), rows))
+    resolved_month = _resolve_month_argument(context.args, store)
+    if resolved_month is None:
+        await update.message.reply_text("Usa /month, /month MM-AAAA o /month last. Ej: /month 04-2026")
+        return
+
+    year, month = resolved_month
+    period = f"{month:02d}/{year:04d}"
+    rows = store.list_expenses_for_month(year, month)
+    await update.message.reply_text(format_summary("Gastos del mes", period, rows))
+    if not rows:
+        return
+
+    export_path = build_month_xlsx(rows, store.database_path.parent / "exports", year, month)
+    with export_path.open("rb") as file_handle:
+        await update.message.reply_document(
+            document=InputFile(file_handle, filename=export_path.name),
+            caption=f"Excel del mes {period}",
+        )
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     store: ExpenseStore = context.application.bot_data["store"]
     text = update.message.text or ""
+
+    if await _handle_delete_all_confirmation(update, context, store, text):
+        return
 
     if await _handle_pending_message(update, context, store, text):
         return
@@ -292,6 +333,20 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         logger.warning("Audio transcription failed: %s", exc)
         await update.message.reply_text(f"No pude transcribir el audio con OpenAI: {exc}")
         return
+
+    if await _handle_delete_all_confirmation(update, context, store, transcript):
+        return
+
+    if await _handle_pending_message(update, context, store, transcript):
+        return
+
+    if _looks_like_structured_entry(transcript):
+        if await _handle_structured_entry(update, context, store, transcript):
+            return
+
+    if await _handle_manual_update(update, context, store, transcript):
+        return
+
     await _handle_payload(
         update,
         context,
@@ -377,6 +432,8 @@ async def _handle_manual_update(update: Update, context: ContextTypes.DEFAULT_TY
         updated_value = parsed
     elif field == "currency":
         updated_value = value.strip().upper() or "ARS"
+    elif field == "category":
+        updated_value = _normalize_category(value)
     else:
         updated_value = value.strip()
 
@@ -433,6 +490,31 @@ async def _handle_pending_message(update: Update, context: ContextTypes.DEFAULT_
     await update.message.reply_text(
         "Tenés un gasto pendiente. Respondé confirmar/cancelar o corregilo con:\n\n"
         f"{_format_expected_expense_template(pending)}"
+    )
+    return True
+
+
+async def _handle_delete_all_confirmation(update: Update, context: ContextTypes.DEFAULT_TYPE, store: ExpenseStore, text: str) -> bool:
+    if not context.user_data.get("pending_delete_all"):
+        return False
+
+    normalized = text.strip().lower()
+    if normalized == "borrar todo":
+        deleted_count = store.delete_all_expenses()
+        context.user_data.pop("pending_delete_all", None)
+        context.user_data.pop("pending_expense", None)
+        context.user_data.pop("last_expense_id", None)
+        context.user_data.pop("active_expense_id", None)
+        await update.message.reply_text(f"Eliminé {deleted_count} gastos guardados.")
+        return True
+
+    if normalized == "cancelar":
+        context.user_data.pop("pending_delete_all", None)
+        await update.message.reply_text("Cancelado. No eliminé los gastos guardados.")
+        return True
+
+    await update.message.reply_text(
+        "Confirmación inválida. Para eliminar todo escribí exactamente BORRAR TODO, o cancelar."
     )
     return True
 
@@ -499,7 +581,7 @@ async def _handle_structured_entry(update: Update, context: ContextTypes.DEFAULT
         fields["currency"] = parsed_currency
 
     if fields.get("category") is not None:
-        fields["category"] = fields["category"].strip()
+        fields["category"] = _normalize_category(fields["category"])
 
     for field, value in fields.items():
         if value is None:
@@ -534,7 +616,7 @@ def _merge_pending_fields(pending: dict[str, Any], fields: dict[str, str]) -> No
             if ok and parsed is not None:
                 pending["currency"] = parsed
         elif field == "category":
-            pending["category"] = value.strip()
+            pending["category"] = _normalize_category(value)
             pending["category_detected"] = bool(pending["category"])
         elif field == "note":
             pending["note"] = value.strip()
@@ -561,10 +643,10 @@ def _normalize_pending_payload(pending: dict[str, Any]) -> dict[str, Any] | None
 
     currency = str(result.get("currency") or "ARS").strip().upper()
     result["currency"] = "ARS" if currency != "ARS" else currency
-    category = str(result.get("category") or "").strip() or None
+    category = _normalize_category(str(result.get("category") or "")) or None
     result["category"] = category
     result["responsable"] = responsable
-    result["note"] = ""
+    result["note"] = str(result.get("note") or "").strip()
     result["confidence"] = str(result.get("confidence") or "medium").strip().lower()
     if result["confidence"] not in {"high", "medium", "low"}:
         result["confidence"] = "medium"
@@ -589,9 +671,9 @@ def _draft_from_pending_payload(pending: dict[str, Any]) -> ExpenseDraft:
         responsable=str(normalized.get("responsable") or "").strip(),
         expense_date=_parse_iso_date(normalized.get("date")) or date.today(),
         amount=float(normalized["amount"]),
-        category=str(normalized.get("category") or "general"),
+        category=_normalize_category(str(normalized.get("category") or "general")),
         currency=str(normalized.get("currency") or "ARS").upper(),
-        note="",
+        note=str(normalized.get("note") or "").strip(),
         raw_text=json.dumps(normalized.get("raw", normalized), ensure_ascii=False),
         source_type=str(normalized.get("source_type") or "photo"),
         media_path=normalized.get("media_path"),
@@ -679,7 +761,7 @@ def _apply_free_text_to_missing_field(pending: dict[str, Any], text: str) -> boo
         pending["responsable"] = value
         pending["responsable_detected"] = True
     elif field == "categoría":
-        pending["category"] = value
+        pending["category"] = _normalize_category(value)
         pending["category_detected"] = True
     else:
         return False
@@ -695,7 +777,7 @@ def _format_missing_fields_message(result: dict[str, Any]) -> str:
     category = result.get("category")
     date_text = result.get("date")
     responsable_text = str(responsable or "").strip() or None
-    amount_text = f"{format_amount(float(amount))} ARS" if amount is not None else None
+    amount_text = format_amount(float(amount)) if amount is not None else None
     pieces: list[str] = []
     if result.get("responsable_detected") and responsable_text:
         pieces.append(f"👤 Responsable: {responsable_text}")
@@ -789,9 +871,8 @@ def _template_amount_text(data: dict[str, Any] | None) -> str:
         return ""
 
     amount = data.get("amount")
-    currency = str(data.get("currency") or "ARS").upper()
     if amount is not None:
-        return f"{format_amount(float(amount))} {currency}"
+        return format_amount(float(amount))
     return ""
 
 
@@ -833,6 +914,36 @@ def _extract_id_from_args(args: list[str]) -> int | None:
     return int(raw)
 
 
+def _resolve_month_argument(args: list[str], store: ExpenseStore) -> tuple[int, int] | None:
+    if not args:
+        today = date.today()
+        return today.year, today.month
+
+    raw = args[0].strip().lower()
+    if raw == "last":
+        return store.get_latest_expense_month()
+
+    match = re.match(r"^(\d{1,2})-(\d{4})$", raw)
+    if match:
+        month = int(match.group(1))
+        year = int(match.group(2))
+        return (year, month) if 1 <= month <= 12 else None
+
+    match = re.match(r"^(\d{1,2})/(\d{4})$", raw)
+    if match:
+        month = int(match.group(1))
+        year = int(match.group(2))
+        return (year, month) if 1 <= month <= 12 else None
+
+    match = re.match(r"^(\d{4})-(\d{1,2})$", raw)
+    if match:
+        year = int(match.group(1))
+        month = int(match.group(2))
+        return (year, month) if 1 <= month <= 12 else None
+
+    return None
+
+
 def _resolve_target_expense_id(context: ContextTypes.DEFAULT_TYPE) -> int | None:
     expense_id = _extract_id_from_args(context.args)
     if expense_id is not None:
@@ -858,24 +969,27 @@ def _parse_edit_command(text: str) -> tuple[str | None, str | None]:
 
 
 def _looks_like_structured_entry(text: str) -> bool:
-    lowered = text.lower()
-    keywords = ("responsable", "fecha", "importe", "monto", "categoria", "categoría", "moneda", "nota")
-    return any(keyword in lowered for keyword in keywords) and ("," in text or "|" in text)
+    return _parse_structured_fields(text) is not None
 
 
 def _parse_structured_fields(text: str) -> dict[str, str] | None:
-    parts = [part.strip() for part in re.split(r"[,|]", text) if part.strip()]
-    if not parts:
+    matches = list(
+        re.finditer(
+            r"(?i)(responsable|fecha|importe|monto|categoria|categoría|moneda|nota)\s*[:=-]?\s*",
+            text,
+        )
+    )
+    if not matches:
         return None
 
     result: dict[str, str] = {}
-    for part in parts:
-        match = re.match(r"^(responsable|fecha|importe|monto|categoria|categoría|moneda|nota)\s*[:=-]?\s*(.+)$", part, flags=re.IGNORECASE)
-        if not match:
-            return None
-
+    for index, match in enumerate(matches):
         key = match.group(1).lower()
-        value = match.group(2).strip()
+        start = match.end()
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        value = text[start:end].strip(" \t\r\n,|.;")
+        if not value:
+            continue
         if key == "responsable":
             key = "responsable"
         elif key in ("importe", "monto"):
@@ -891,7 +1005,7 @@ def _parse_structured_fields(text: str) -> dict[str, str] | None:
 
         result[key] = value
 
-    return result
+    return result or None
 
 
 def _validate_date(value: str) -> tuple[bool, date | None]:
@@ -909,7 +1023,9 @@ def _validate_date(value: str) -> tuple[bool, date | None]:
 
 
 def _validate_amount(value: str) -> tuple[bool, float | None]:
-    cleaned = value.strip().replace("$", "").replace("ARS", "").replace(" ", "")
+    cleaned = _extract_amount_token(value)
+    if cleaned is None:
+        return False, None
     if cleaned.startswith("-"):
         return False, None
     cleaned = cleaned.replace(".", "").replace(",", ".")
@@ -929,6 +1045,13 @@ def _validate_currency(value: str) -> tuple[bool, str | None]:
     return False, None
 
 
+def _normalize_category(value: str) -> str:
+    normalized = value.strip().lower()
+    if not normalized:
+        return ""
+    return normalized[0].upper() + normalized[1:]
+
+
 async def _reply_bad_format(update: Update) -> None:
     await update.message.reply_text(
         f"Formato incorrecto. Usá este formato:\n\n{_format_expected_expense_template(None)}"
@@ -943,12 +1066,22 @@ def _parse_date_value(value: str) -> date | None:
 
 
 def _parse_amount_value(value: str) -> float | None:
-    cleaned = value.strip().replace("$", "").replace("ARS", "").replace(" ", "")
+    cleaned = _extract_amount_token(value)
+    if cleaned is None:
+        return None
     cleaned = cleaned.replace(".", "").replace(",", ".")
     try:
         return float(cleaned)
     except ValueError:
         return None
+
+
+def _extract_amount_token(value: str) -> str | None:
+    compact = value.strip().replace("ARS", "").replace("$", "").replace(" ", "")
+    if not compact:
+        return None
+    match = re.search(r"-?\d[\d\.,]*", compact)
+    return match.group(0) if match else None
 
 
 def format_amount(value: float) -> str:
@@ -962,7 +1095,7 @@ def format_expense_response(expense_id: int, draft) -> str:
         f"Guardado #{expense_id}\n\n"
         f"👤 Responsable: {draft.responsable or 'No detectado'}\n"
         f"📅 Fecha: {draft.expense_date.strftime('%d/%m/%Y') if draft.expense_date else 'No detectado'}\n"
-        f"💰 Importe: {format_amount(draft.amount)} {draft.currency if draft.currency else 'No detectado'}\n"
+        f"💰 Importe: {format_amount(draft.amount)}\n"
         f"🏷️ Categoría: {draft.category or 'No detectado'}\n"
         f"📝 Nota: {draft.note or ''}"
     )
@@ -977,14 +1110,13 @@ def format_expense_record(expense: dict) -> str:
         except ValueError:
             expense_date = str(expense_date)
     amount = format_amount(float(expense.get("amount") or 0)) if expense.get("amount") is not None else "No detectado"
-    currency = expense.get("currency") or "No detectado"
     category = expense.get("category") or "No detectado"
     note = expense.get("note") or ""
     return (
         f"Guardado #{expense.get('id')}\n\n"
         f"👤 Responsable: {responsable}\n"
         f"📅 Fecha: {expense_date}\n"
-        f"💰 Importe: {amount} {currency}\n"
+        f"💰 Importe: {amount}\n"
         f"🏷️ Categoría: {category}\n"
         f"📝 Nota: {note}"
     )
@@ -995,9 +1127,32 @@ def format_summary(title: str, period: str, rows: list[dict]) -> str:
         return f"{title} ({period})\n\nNo hay gastos guardados."
 
     total = sum(float(row.get("amount") or 0) for row in rows)
-    lines = [f"{title} ({period})", f"Total: {format_amount(total)} ARS", ""]
+    category_totals: dict[str, float] = {}
+    for row in rows:
+        category = str(row.get("category") or "general")
+        category_totals[category] = category_totals.get(category, 0) + float(row.get("amount") or 0)
+
+    lines = [
+        f"{title} ({period})",
+        f"Cantidad: {len(rows)}",
+        f"Total: {format_amount(total)}",
+        "",
+        "Por categoría:",
+    ]
+    for category, amount in sorted(category_totals.items()):
+        lines.append(f"- {category}: {format_amount(amount)}")
+
+    lines.append("")
+    lines.append("Detalle:")
     for row in rows:
         lines.append(
-            f"#{row['id']} {row.get('responsable') or '-'} | {row['expense_date']} | {format_amount(row['amount'])} {row['currency']} | {row['category']}"
+            f"#{row['id']} {_format_summary_date(row.get('expense_date'))} | {row.get('responsable') or '-'} | {format_amount(row['amount'])} | {row['category']}"
         )
     return "\n".join(lines)
+
+
+def _format_summary_date(value: Any) -> str:
+    try:
+        return date.fromisoformat(str(value)).strftime("%d/%m/%Y")
+    except (TypeError, ValueError):
+        return str(value or "-")

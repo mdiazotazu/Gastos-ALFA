@@ -3,11 +3,10 @@ pyproject.toml
 src/gastos_bot/__init__.py
 src/gastos_bot/bot.py
 src/gastos_bot/config.py
+src/gastos_bot/exporting.py
 src/gastos_bot/main.py
 src/gastos_bot/models.py
-src/gastos_bot/ocr.py
 src/gastos_bot/openai_extractor.py
-src/gastos_bot/parsing.py
 src/gastos_bot/storage.py
 src/gastos_bot/transcription.py
 src/gastos_telegram_bot.egg-info/PKG-INFO
@@ -16,3 +15,7 @@ src/gastos_telegram_bot.egg-info/dependency_links.txt
 src/gastos_telegram_bot.egg-info/entry_points.txt
 src/gastos_telegram_bot.egg-info/requires.txt
 src/gastos_telegram_bot.egg-info/top_level.txt
+tests/test_bot_flows.py
+tests/test_bot_helpers.py
+tests/test_exporting.py
+tests/test_storage.py
