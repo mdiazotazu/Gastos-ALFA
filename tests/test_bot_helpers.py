@@ -45,6 +45,42 @@ def test_parse_structured_entry_fields_from_voice_style_block():
     }
 
 
+def test_parse_structured_entry_fields_from_bot_output_block_with_emojis_and_empty_note():
+    text = (
+        "Guardado #29\n\n"
+        "👤 Responsable: Matias\n"
+        "📅 Fecha: 30/04/2026\n"
+        "💰 Importe: 6300\n"
+        "🏷️ Categoría: Supermercado\n"
+        "📝 Nota:"
+    )
+
+    assert _looks_like_structured_entry(text)
+    assert _parse_structured_fields(text) == {
+        "responsable": "Matias",
+        "expense_date": "30/04/2026",
+        "amount": "6300",
+        "category": "Supermercado",
+    }
+
+
+def test_parse_structured_entry_ignores_placeholders_without_emojis():
+    text = (
+        "Responsable: No detectado\n"
+        "Fecha: 2026-04-30\n"
+        "Importe: 6300\n"
+        "Categoría: Supermercado\n"
+        "Nota:"
+    )
+
+    assert _looks_like_structured_entry(text)
+    assert _parse_structured_fields(text) == {
+        "expense_date": "2026-04-30",
+        "amount": "6300",
+        "category": "Supermercado",
+    }
+
+
 def test_validate_date_amount_and_currency():
     assert _validate_date("24/04/2026") == (True, date(2026, 4, 24))
     assert _validate_amount("$7.800,50") == (True, 7800.50)
@@ -86,6 +122,12 @@ def test_normalize_category_title_cases_any_input():
     assert _normalize_category("supermercado") == "Supermercado"
     assert _normalize_category("SUPERMERCADO") == "Supermercado"
     assert _normalize_category("sUperMercado") == "Supermercado"
+    assert _normalize_category("Quimica") == "Química"
+    assert _normalize_category("Química") == "Química"
+    assert _normalize_category("Quìmica") == "Química"
+    assert _normalize_category("quimica!!!") == "Química"
+    assert _normalize_category("@química.") == "Química"
+    assert _normalize_category("comida-rápida") == "Comida rapida"
     assert _normalize_category(" comida RAPIDA ") == "Comida rapida"
     assert _normalize_category("") == ""
 
@@ -105,11 +147,26 @@ def test_format_summary_includes_total_count_and_rows():
     assert "Total: 1500" in summary
     assert "ARS" not in summary
     assert "Por categoría:" in summary
-    assert "- comida: 500" in summary
-    assert "- hogar: 1000" in summary
+    assert "- Comida: 500" in summary
+    assert "- Hogar: 1000" in summary
     assert "#2" in summary
     assert "25/04/2026" in summary
     assert "Ana" in summary
+
+
+def test_format_summary_groups_equivalent_categories_with_accents_and_signs():
+    summary = format_summary(
+        "Gastos del mes",
+        "04/2026",
+        [
+            {"id": 2, "responsable": "Ana", "expense_date": "2026-04-25", "amount": 500, "currency": "ARS", "category": "Quimica"},
+            {"id": 1, "responsable": "Juan", "expense_date": "2026-04-24", "amount": 1000, "currency": "ARS", "category": "Quìmica!!!"},
+        ],
+    )
+
+    assert "- Química: 1500" in summary
+    assert "- Quimica:" not in summary
+    assert "- Quìmica" not in summary
 
 
 class FakeMonthStore:

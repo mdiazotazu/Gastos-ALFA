@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
+import unicodedata
 from dataclasses import asdict
 from pathlib import Path
 from datetime import date
@@ -11,11 +13,13 @@ from typing import Any
 
 from telegram import Update
 from telegram import InputFile
+from telegram.error import TimedOut
 from telegram.ext import Application, ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
 
+from .category import normalize_category
 from .config import Settings
 from .exporting import build_month_xlsx
-from .openai_extractor import OpenAIExtractionError, extract_expense_from_image, extract_expense_from_text
+from .openai_extractor import OpenAIExtractionError, extract_edit_fields_from_text, extract_expense_from_image, extract_expense_from_text
 from .models import ExpenseDraft
 from .storage import ExpenseStore
 from .transcription import transcribe_audio_openai
@@ -38,6 +42,7 @@ def build_application(settings: Settings, store: ExpenseStore) -> Application:
     application.add_handler(CommandHandler("show", show_command))
     application.add_handler(CommandHandler("last", last_command))
     application.add_handler(CommandHandler("edit", edit_command))
+    application.add_handler(CommandHandler("done", done_command))
     application.add_handler(CommandHandler("delete", delete_command))
     application.add_handler(CommandHandler("deleteall", delete_all_command))
     application.add_handler(CommandHandler("clearall", delete_all_command))
@@ -54,7 +59,10 @@ def build_application(settings: Settings, store: ExpenseStore) -> Application:
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
-        "Envíame un gasto en texto, foto o audio, aunque venga incompleto.\n"
+        "Envíame un gasto en texto, foto o audio, aunque venga incompleto.\n\n"
+        "Formato sugerido:\n"
+        f"{_format_expected_expense_template(None)}\n\n"
+        "También podés escribirlo libremente, por ejemplo: supermercado 6300 hoy.\n"
         "Usa /help para ver comandos.\n"
         "Te voy a pedir solo los datos que falten antes de guardarlo."
     )
@@ -68,6 +76,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "/show #id - muestra los datos del gasto\n"
         "/last - muestra el último gasto\n"
         "/edit #id - edita un gasto guardado\n"
+        "/done - sale del modo edición\n"
         "/delete #id - elimina un gasto guardado\n"
         "/deleteall - elimina todos los gastos guardados\n"
         "/today - resumen de gastos de hoy\n"
@@ -105,8 +114,9 @@ async def list_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     lines = ["Últimos gastos:"]
     for row in rows:
+        category = _normalize_category(str(row.get("category") or "general"))
         lines.append(
-            f"#{row['id']} {row.get('responsable') or '-'} | {row['expense_date']} | {format_amount(row['amount'])} | {row['category']} | {row['note'] or '-'}"
+            f"#{row['id']} {row.get('responsable') or '-'} | {row['expense_date']} | {format_amount(row['amount'])} | {category} | {row['note'] or '-'}"
         )
     await update.message.reply_text("\n".join(lines))
 
@@ -186,11 +196,21 @@ async def edit_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await update.message.reply_text("No encontré ese gasto.")
         return
 
+    context.user_data["edit_expense_id"] = expense_id
     context.user_data["active_expense_id"] = expense_id
     context.user_data["last_expense_id"] = expense_id
     await update.message.reply_text(
-        f"Editando #{expense_id}.\n\n{_format_expected_expense_template(expense)}"
+        f"Editando #{expense_id}.\n\n{_format_expected_expense_template(expense)}\n\nPara salir, escribí cancelar o /done."
     )
+
+
+async def done_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.user_data.get("edit_expense_id"):
+        await update.message.reply_text("No estás editando ningún gasto ahora.")
+        return
+
+    _clear_edit_mode(context)
+    await update.message.reply_text("Listo. Salí del modo edición.")
 
 
 async def delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -209,6 +229,8 @@ async def delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         context.user_data.pop("last_expense_id", None)
     if context.user_data.get("active_expense_id") == expense_id:
         context.user_data.pop("active_expense_id", None)
+    if context.user_data.get("edit_expense_id") == expense_id:
+        context.user_data.pop("edit_expense_id", None)
     await update.message.reply_text(f"Eliminado #{expense_id}")
 
 
@@ -268,11 +290,17 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if await _handle_pending_message(update, context, store, text):
         return
 
+    if await _handle_edit_exit_message(update, context, text):
+        return
+
     if _looks_like_structured_entry(text):
         if await _handle_structured_entry(update, context, store, text):
             return
 
     if await _handle_manual_update(update, context, store, text):
+        return
+
+    if await _handle_edit_message(update, context, store, text):
         return
 
     await _handle_payload(update, context, store, text, source_type="text")
@@ -284,8 +312,11 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     photo = update.message.photo[-1]
     media_path = _media_path(store, "photos", f"photo_{photo.file_unique_id}.jpg")
 
-    file = await context.bot.get_file(photo.file_id)
-    await file.download_to_drive(custom_path=str(media_path))
+    try:
+        await _download_telegram_file(context, photo.file_id, media_path)
+    except TimedOut:
+        await update.message.reply_text("No pude bajar la foto desde Telegram. Probá de nuevo en unos segundos.")
+        return
 
     if not settings.openai_api_key:
         await update.message.reply_text("OpenAI no está configurado para analizar imágenes.")
@@ -318,8 +349,11 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     voice = update.message.voice
     media_path = _media_path(store, "voices", f"voice_{voice.file_unique_id}.ogg")
 
-    file = await context.bot.get_file(voice.file_id)
-    await file.download_to_drive(custom_path=str(media_path))
+    try:
+        await _download_telegram_file(context, voice.file_id, media_path)
+    except TimedOut:
+        await update.message.reply_text("No pude bajar el audio desde Telegram. Probá de nuevo en unos segundos.")
+        return
 
     try:
         if not settings.openai_api_key:
@@ -340,11 +374,17 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if await _handle_pending_message(update, context, store, transcript):
         return
 
+    if await _handle_edit_exit_message(update, context, transcript):
+        return
+
     if _looks_like_structured_entry(transcript):
         if await _handle_structured_entry(update, context, store, transcript):
             return
 
     if await _handle_manual_update(update, context, store, transcript):
+        return
+
+    if await _handle_edit_message(update, context, store, transcript):
         return
 
     await _handle_payload(
@@ -408,46 +448,63 @@ def _media_path(store: ExpenseStore, folder: str, filename: str) -> Path:
     return media_dir / filename
 
 
+async def _download_telegram_file(
+    context: ContextTypes.DEFAULT_TYPE,
+    file_id: str,
+    target_path: Path,
+    attempts: int = 3,
+) -> None:
+    last_error: TimedOut | None = None
+    for attempt in range(attempts):
+        try:
+            file = await context.bot.get_file(file_id)
+            await file.download_to_drive(custom_path=str(target_path))
+            return
+        except TimedOut as exc:
+            last_error = exc
+            if attempt == attempts - 1:
+                break
+            await asyncio.sleep(1)
+    if last_error is not None:
+        raise last_error
+
+
 async def _handle_manual_update(update: Update, context: ContextTypes.DEFAULT_TYPE, store: ExpenseStore, text: str) -> bool:
     field, value = _parse_edit_command(text)
     if not field:
         return False
 
-    expense_id = context.user_data.get("active_expense_id") or context.user_data.get("last_expense_id")
+    expense_id = _resolve_edit_expense_id(context)
     if not expense_id:
-        await update.message.reply_text("No tengo un gasto reciente para editar. Envía primero un gasto.")
+        return False
+
+    return await _apply_edit_fields(update, store, expense_id, {field: value})
+
+
+async def _handle_edit_message(update: Update, context: ContextTypes.DEFAULT_TYPE, store: ExpenseStore, text: str) -> bool:
+    expense_id = _resolve_edit_expense_id(context)
+    if not expense_id:
+        return False
+
+    stripped = text.strip()
+    if not stripped:
         return True
 
-    if field == "expense_date":
-        parsed = _parse_date_value(value)
-        if not parsed:
-            await update.message.reply_text("No pude leer la fecha. Usa formato dd/mm/aaaa.")
-            return True
-        updated_value = parsed.isoformat()
-    elif field == "amount":
-        parsed = _parse_amount_value(value)
-        if parsed is None:
-            await update.message.reply_text("No pude leer el importe.")
-            return True
-        updated_value = parsed
-    elif field == "currency":
-        updated_value = value.strip().upper() or "ARS"
-    elif field == "category":
-        updated_value = _normalize_category(value)
-    else:
-        updated_value = value.strip()
+    settings: Settings = context.application.bot_data["settings"]
+    if settings.openai_api_key:
+        try:
+            fields = extract_edit_fields_from_text(stripped, api_key=settings.openai_api_key, model=settings.openai_model)
+        except OpenAIExtractionError as exc:
+            logger.warning("OpenAI edit extraction failed: %s", exc)
+        else:
+            if _has_edit_fields(fields):
+                return await _apply_edit_fields(update, store, expense_id, fields)
 
-    ok = store.update_expense_field(expense_id, field, updated_value)
-    if not ok:
-        await update.message.reply_text("No pude actualizar ese gasto.")
-        return True
-
-    expense = store.get_expense(expense_id)
-    if not expense:
-        await update.message.reply_text("Actualizado, pero no pude recargar el gasto.")
-        return True
-
-    await update.message.reply_text(format_expense_record(expense))
+    await update.message.reply_text(
+        "No pude entender qué campo querés editar. Probá con este formato:\n\n"
+        f"{_format_expected_expense_template(None)}\n\n"
+        "Para salir, escribí cancelar o /done."
+    )
     return True
 
 
@@ -505,6 +562,7 @@ async def _handle_delete_all_confirmation(update: Update, context: ContextTypes.
         context.user_data.pop("pending_expense", None)
         context.user_data.pop("last_expense_id", None)
         context.user_data.pop("active_expense_id", None)
+        context.user_data.pop("edit_expense_id", None)
         await update.message.reply_text(f"Eliminé {deleted_count} gastos guardados.")
         return True
 
@@ -531,7 +589,7 @@ async def _save_pending_or_request_confirmation(update: Update, context: Context
 
     if normalized["confidence"] != "high" or normalized["needs_confirmation"]:
         context.user_data["pending_expense"] = normalized
-        await update.message.reply_text(_format_pending_extraction(normalized))
+        await update.message.reply_text(_format_missing_fields_message(normalized))
         return True
 
     draft = _draft_from_pending_payload(normalized)
@@ -551,39 +609,60 @@ async def _handle_structured_entry(update: Update, context: ContextTypes.DEFAULT
         )
         return True
 
-    expense_id = context.user_data.get("active_expense_id") or context.user_data.get("last_expense_id")
+    expense_id = _resolve_edit_expense_id(context)
     if not expense_id:
+        return False
+
+    if not fields:
+        await update.message.reply_text("No encontré campos válidos para actualizar en ese mensaje.")
+        return True
+
+    return await _apply_edit_fields(update, store, expense_id, fields)
+
+
+async def _apply_edit_fields(update: Update, store: ExpenseStore, expense_id: int, fields: dict[str, Any]) -> bool:
+    normalized: dict[str, Any] = {}
+
+    if fields.get("expense_date") is not None:
+        parsed_date = _parse_date_value(str(fields["expense_date"]))
+        if parsed_date is None:
+            await update.message.reply_text("No pude leer la fecha. Usá dd/mm/aaaa o aaaa-mm-dd.")
+            return True
+        normalized["expense_date"] = parsed_date.isoformat()
+
+    if fields.get("amount") is not None:
+        amount_value = fields["amount"]
+        parsed_amount = amount_value if isinstance(amount_value, (int, float)) else _parse_amount_value(str(amount_value))
+        if parsed_amount is None or float(parsed_amount) <= 0:
+            await update.message.reply_text("No pude leer el importe.")
+            return True
+        normalized["amount"] = float(parsed_amount)
+
+    if fields.get("currency") is not None:
+        ok, parsed_currency = _validate_currency(str(fields["currency"]))
+        if not ok or parsed_currency is None:
+            await update.message.reply_text("No pude leer la moneda. Hoy solo acepto ARS.")
+            return True
+        normalized["currency"] = parsed_currency
+
+    if fields.get("category") is not None:
+        normalized["category"] = _normalize_category(str(fields["category"]))
+
+    if fields.get("responsable") is not None:
+        normalized["responsable"] = str(fields["responsable"]).strip()
+
+    if fields.get("note") is not None:
+        normalized["note"] = str(fields["note"]).strip()
+
+    if not normalized:
         await update.message.reply_text(
-            "Primero elegí un gasto con /edit #id o /last.\n\n"
-            f"{_format_expected_expense_template(None)}"
+            "No pude entender qué campo querés editar. Probá con este formato:\n\n"
+            f"{_format_expected_expense_template(None)}\n\n"
+            "Para salir, escribí cancelar o /done."
         )
         return True
 
-    if fields.get("expense_date") is not None:
-        ok, parsed_date = _validate_date(fields["expense_date"])
-        if not ok or parsed_date is None:
-            await _reply_bad_format(update)
-            return True
-        fields["expense_date"] = parsed_date.isoformat()
-
-    if fields.get("amount") is not None:
-        ok, parsed_amount = _validate_amount(fields["amount"])
-        if not ok or parsed_amount is None:
-            await _reply_bad_format(update)
-            return True
-        fields["amount"] = parsed_amount
-
-    if fields.get("currency") is not None:
-        ok, parsed_currency = _validate_currency(fields["currency"])
-        if not ok or parsed_currency is None:
-            await _reply_bad_format(update)
-            return True
-        fields["currency"] = parsed_currency
-
-    if fields.get("category") is not None:
-        fields["category"] = _normalize_category(fields["category"])
-
-    for field, value in fields.items():
+    for field, value in normalized.items():
         if value is None:
             continue
         store.update_expense_field(expense_id, field, value)
@@ -593,15 +672,43 @@ async def _handle_structured_entry(update: Update, context: ContextTypes.DEFAULT
         await update.message.reply_text("No pude recargar el gasto editado.")
         return True
 
-    await update.message.reply_text(format_expense_record(expense))
+    await update.message.reply_text(f"{format_expense_record(expense)}\n\n{_edit_mode_footer()}")
     return True
+
+
+def _has_edit_fields(fields: dict[str, Any]) -> bool:
+    return any(fields.get(key) is not None for key in ("responsable", "expense_date", "amount", "currency", "category", "note"))
+
+
+async def _handle_edit_exit_message(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> bool:
+    if not context.user_data.get("edit_expense_id"):
+        return False
+
+    normalized = text.strip().lower()
+    if normalized not in {"cancelar", "/done"}:
+        return False
+
+    _clear_edit_mode(context)
+    await update.message.reply_text("Listo. Salí del modo edición.")
+    return True
+
+
+def _clear_edit_mode(context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.user_data.pop("edit_expense_id", None)
+
+
+def _edit_mode_footer() -> str:
+    return "Seguís editando este gasto. Para salir, escribí cancelar o /done."
 
 
 def _merge_pending_fields(pending: dict[str, Any], fields: dict[str, str]) -> None:
     for field, value in fields.items():
         if value is None:
             continue
-        if field == "expense_date":
+        if field == "responsable":
+            pending["responsable"] = value.strip()
+            pending["responsable_detected"] = bool(pending["responsable"])
+        elif field == "expense_date":
             ok, parsed = _validate_date(value)
             if ok and parsed is not None:
                 pending["date"] = parsed.isoformat()
@@ -655,7 +762,7 @@ def _normalize_pending_payload(pending: dict[str, Any]) -> dict[str, Any] | None
     result["amount_detected"] = bool(result.get("amount_detected"))
     result["category_detected"] = bool(result.get("category_detected")) or bool(result.get("category"))
     result["missing_fields"] = _missing_required_fields(result)
-    result["needs_confirmation"] = bool(result.get("needs_confirmation")) or bool(result["missing_fields"])
+    result["needs_confirmation"] = result["confidence"] != "high" or bool(result["missing_fields"])
     return result
 
 
@@ -736,7 +843,7 @@ def _count_detected_required_fields(payload: dict[str, Any]) -> int:
 
 
 def _apply_free_text_to_missing_field(pending: dict[str, Any], text: str) -> bool:
-    missing = pending.get("missing_fields") or []
+    missing = pending.get("missing_fields") or _missing_required_fields(pending)
     if len(missing) != 1:
         return False
 
@@ -882,7 +989,7 @@ def _template_category_text(data: dict[str, Any] | None) -> str:
 
     category = data.get("category")
     if category:
-        return str(category)
+        return _normalize_category(str(category))
     return ""
 
 
@@ -951,20 +1058,27 @@ def _resolve_target_expense_id(context: ContextTypes.DEFAULT_TYPE) -> int | None
     return context.user_data.get("active_expense_id") or context.user_data.get("last_expense_id")
 
 
+def _resolve_edit_expense_id(context: ContextTypes.DEFAULT_TYPE) -> int | None:
+    return context.user_data.get("edit_expense_id")
+
+
 def _parse_edit_command(text: str) -> tuple[str | None, str | None]:
     normalized = text.strip()
     patterns = {
-        "responsable": r"^(?:responsable)\s*[:=-]?\s*(.+)$",
-        "expense_date": r"^(?:fecha)\s*[:=-]?\s*(.+)$",
-        "amount": r"^(?:importe|monto|total)\s*[:=-]?\s*(.+)$",
-        "category": r"^(?:categoria|categoría)\s*[:=-]?\s*(.+)$",
-        "currency": r"^(?:moneda)\s*[:=-]?\s*(.+)$",
-        "note": r"^(?:nota)\s*[:=-]?\s*(.+)$",
+        "responsable": r"^(?:[^\w\s]+\s*)?(?:responsable)\s*[:=-]?\s*(.*)$",
+        "expense_date": r"^(?:[^\w\s]+\s*)?(?:fecha)\s*[:=-]?\s*(.*)$",
+        "amount": r"^(?:[^\w\s]+\s*)?(?:importe|monto|total)\s*[:=-]?\s*(.*)$",
+        "category": r"^(?:[^\w\s]+\s*)?(?:categoria|categoría)\s*[:=-]?\s*(.*)$",
+        "currency": r"^(?:[^\w\s]+\s*)?(?:moneda)\s*[:=-]?\s*(.*)$",
+        "note": r"^(?:[^\w\s]+\s*)?(?:nota)\s*[:=-]?\s*(.*)$",
     }
     for field, pattern in patterns.items():
         match = re.match(pattern, normalized, flags=re.IGNORECASE)
         if match:
-            return field, match.group(1).strip()
+            value = _clean_structured_field_value(field, match.group(1))
+            if value is None:
+                return None, None
+            return field, value
     return None, None
 
 
@@ -975,7 +1089,7 @@ def _looks_like_structured_entry(text: str) -> bool:
 def _parse_structured_fields(text: str) -> dict[str, str] | None:
     matches = list(
         re.finditer(
-            r"(?i)(responsable|fecha|importe|monto|categoria|categoría|moneda|nota)\s*[:=-]?\s*",
+            r"(?i)(?:[^\w\s]+\s*)?(responsable|fecha|importe|monto|categoria|categoría|moneda|nota)\s*[:=-]?\s*",
             text,
         )
     )
@@ -987,8 +1101,8 @@ def _parse_structured_fields(text: str) -> dict[str, str] | None:
         key = match.group(1).lower()
         start = match.end()
         end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-        value = text[start:end].strip(" \t\r\n,|.;")
-        if not value:
+        value = _clean_structured_field_value(key, text[start:end])
+        if value is None:
             continue
         if key == "responsable":
             key = "responsable"
@@ -1006,6 +1120,26 @@ def _parse_structured_fields(text: str) -> dict[str, str] | None:
         result[key] = value
 
     return result or None
+
+
+def _clean_structured_field_value(field: str, value: str) -> str | None:
+    cleaned = value.strip(" \t\r\n,|.;")
+    if field == "note":
+        cleaned = cleaned.rstrip(" \t\r\n")
+
+    if not cleaned:
+        return None
+
+    normalized = _normalize_placeholder_value(cleaned)
+    if normalized in {"no detectado", "no detectada", "no disponible", "n/a", "na", "-"}:
+        return None
+
+    return cleaned
+
+
+def _normalize_placeholder_value(value: str) -> str:
+    normalized = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
+    return normalized.strip().lower()
 
 
 def _validate_date(value: str) -> tuple[bool, date | None]:
@@ -1046,10 +1180,7 @@ def _validate_currency(value: str) -> tuple[bool, str | None]:
 
 
 def _normalize_category(value: str) -> str:
-    normalized = value.strip().lower()
-    if not normalized:
-        return ""
-    return normalized[0].upper() + normalized[1:]
+    return normalize_category(value)
 
 
 async def _reply_bad_format(update: Update) -> None:
@@ -1059,9 +1190,16 @@ async def _reply_bad_format(update: Update) -> None:
 
 
 def _parse_date_value(value: str) -> date | None:
+    compact = value.strip()
+    if re.match(r"^\d{4}-\d{1,2}-\d{1,2}$", compact):
+        try:
+            return date.fromisoformat(compact)
+        except ValueError:
+            return None
+
     from dateparser import parse
 
-    parsed = parse(value, languages=["es", "en"], settings={"DATE_ORDER": "DMY", "PREFER_DATES_FROM": "past"})
+    parsed = parse(compact, languages=["es", "en"], settings={"DATE_ORDER": "DMY", "PREFER_DATES_FROM": "past"})
     return parsed.date() if parsed else None
 
 
@@ -1110,7 +1248,7 @@ def format_expense_record(expense: dict) -> str:
         except ValueError:
             expense_date = str(expense_date)
     amount = format_amount(float(expense.get("amount") or 0)) if expense.get("amount") is not None else "No detectado"
-    category = expense.get("category") or "No detectado"
+    category = _normalize_category(str(expense.get("category") or "")) or "No detectado"
     note = expense.get("note") or ""
     return (
         f"Guardado #{expense.get('id')}\n\n"
@@ -1129,7 +1267,7 @@ def format_summary(title: str, period: str, rows: list[dict]) -> str:
     total = sum(float(row.get("amount") or 0) for row in rows)
     category_totals: dict[str, float] = {}
     for row in rows:
-        category = str(row.get("category") or "general")
+        category = _normalize_category(str(row.get("category") or "general"))
         category_totals[category] = category_totals.get(category, 0) + float(row.get("amount") or 0)
 
     lines = [
@@ -1145,8 +1283,9 @@ def format_summary(title: str, period: str, rows: list[dict]) -> str:
     lines.append("")
     lines.append("Detalle:")
     for row in rows:
+        category = _normalize_category(str(row.get("category") or "general"))
         lines.append(
-            f"#{row['id']} {_format_summary_date(row.get('expense_date'))} | {row.get('responsable') or '-'} | {format_amount(row['amount'])} | {row['category']}"
+            f"#{row['id']} {_format_summary_date(row.get('expense_date'))} | {row.get('responsable') or '-'} | {format_amount(row['amount'])} | {category}"
         )
     return "\n".join(lines)
 

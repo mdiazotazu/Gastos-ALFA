@@ -4,6 +4,8 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from .category import normalize_category
+
 
 def build_month_xlsx(rows: list[dict[str, Any]], export_dir: Path, year: int, month: int) -> Path:
     from openpyxl import Workbook
@@ -30,7 +32,7 @@ def build_month_xlsx(rows: list[dict[str, Any]], export_dir: Path, year: int, mo
     for row in rows:
         amount = float(row.get("amount") or 0)
         total += amount
-        category = str(row.get("category") or "general")
+        category = normalize_category(str(row.get("category") or "general"))
         category_totals[category] = category_totals.get(category, 0) + amount
         sheet.append(
             [

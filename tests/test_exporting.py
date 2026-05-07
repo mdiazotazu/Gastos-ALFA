@@ -60,3 +60,43 @@ def test_build_month_xlsx_creates_persistent_workbook(tmp_path):
     assert sheet.cell(row=7, column=2).value == 1500
     assert "Moneda" not in [sheet.cell(row=1, column=column).value for column in range(1, 8)]
     assert "ARS" not in [cell.value for row in sheet.iter_rows() for cell in row]
+
+
+def test_build_month_xlsx_groups_equivalent_categories_with_accents_and_signs(tmp_path):
+    export_path = build_month_xlsx(
+        [
+            {
+                "id": 2,
+                "expense_date": "2026-04-25",
+                "responsable": "Ana",
+                "amount": 500,
+                "currency": "ARS",
+                "category": "Quimica",
+                "note": "",
+                "source_type": "photo",
+            },
+            {
+                "id": 1,
+                "expense_date": "2026-04-24",
+                "responsable": "Juan",
+                "amount": 1000,
+                "currency": "ARS",
+                "category": "Quìmica!!!",
+                "note": "",
+                "source_type": "text",
+            },
+        ],
+        tmp_path / "exports",
+        2026,
+        4,
+    )
+
+    workbook = load_workbook(export_path)
+    sheet = workbook.active
+
+    category_rows = [
+        (sheet.cell(row=row, column=1).value, sheet.cell(row=row, column=2).value)
+        for row in range(10, 12)
+        if sheet.cell(row=row, column=1).value
+    ]
+    assert category_rows == [("Química", 1500)]
