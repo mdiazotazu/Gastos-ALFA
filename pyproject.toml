@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gastos-telegram-bot"
+version = "0.1.0"
+description = "Bot de Telegram para registrar gastos con OpenAI y SQLite"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "python-telegram-bot==21.6",
+  "python-dotenv==1.0.1",
+  "openai>=1.0.0,<2",
+  "Pillow==10.4.0",
+  "dateparser==1.2.0",
+  "openpyxl==3.1.5",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest==8.3.3",
+]
+
+[project.scripts]
+gastos-bot = "gastos_bot.main:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
