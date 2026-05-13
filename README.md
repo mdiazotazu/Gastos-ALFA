@@ -1,90 +1,155 @@
 # Gastos Telegram Bot
 
-Bot de Telegram en Python para registrar gastos desde texto, fotos y audios, guardarlos en SQLite local y consultarlos o editarlos despues.
+Bot de Telegram en Python para registrar gastos personales desde texto, fotos de tickets y audios. Usa OpenAI para extraer datos, guarda la informacion en SQLite local y permite consultar, editar y exportar reportes mensuales en Excel.
 
-## Estado actual
+## Funcionalidades
 
-- Canal activo: Telegram.
-- Base de datos: SQLite local.
-- Extraccion principal: OpenAI para texto e imagenes.
-- Transcripcion de audio: OpenAI.
-- Fallback local: no hay fallback local activo en el codigo actual.
-- WhatsApp: fuera de alcance por ahora.
+- Registro de gastos desde texto libre o formato estructurado.
+- Analisis de imagenes de tickets con OpenAI.
+- Transcripcion y procesamiento de audios con OpenAI.
+- Persistencia local en SQLite.
+- Edicion flexible de gastos desde Telegram con `/edit`.
+- Normalizacion de categorias para evitar duplicados por acentos o signos.
+- Resumen diario y mensual.
+- Exportacion mensual a `.xlsx` con `/month`.
+- Tests automatizados con `pytest`.
 
-## Campos guardados
+## Tecnologias
 
-- `responsable`: texto libre.
-- `fecha`: fecha del gasto.
-- `importe`: numero positivo.
-- `categoria`: texto libre.
-- `moneda`: actualmente solo `ARS`.
-- `nota`: se guarda vacia por defecto en extracciones automaticas.
-- `raw_text`, `source_type`, `media_path` y `extracted_text`: datos tecnicos para trazabilidad.
+- Python 3.11+
+- python-telegram-bot 21.6
+- OpenAI API
+- SQLite
+- Pillow
+- dateparser
+- openpyxl
+- python-dotenv
+- pytest
 
 ## Requisitos
 
-- Python 3.11+
-- Un bot de Telegram y su token.
-- Una API key de OpenAI para analizar texto, fotos y audios.
+- Python 3.11 o superior.
+- Un bot de Telegram creado con BotFather.
+- Una API key de OpenAI.
 
-## Configuracion rapida
+## Instalacion
 
-1. Copia `.env.example` a `.env`.
-2. Completa `TELEGRAM_BOT_TOKEN` y `OPENAI_API_KEY`.
-3. Instala el proyecto: `pip install -e .`.
-4. Ejecuta: `gastos-bot`.
+1. Clona el repositorio:
 
-Tambien podes abrir `iniciar-bot.bat` con doble clic para levantar el bot en Windows.
+```powershell
+git clone <url-del-repositorio>
+cd gastos-telegram-bot
+```
 
-## Variables de entorno
+2. Crea y activa un entorno virtual:
 
-- `TELEGRAM_BOT_TOKEN`: token del bot de Telegram.
+```powershell
+python -m venv .venv
+.\.venv\Scripts\activate
+```
+
+3. Instala el proyecto:
+
+```powershell
+pip install -e .[dev]
+```
+
+4. Crea tu archivo de configuracion:
+
+```powershell
+copy .env.example .env
+```
+
+5. Completa `.env` con tus credenciales.
+
+6. Ejecuta el bot:
+
+```powershell
+gastos-bot
+```
+
+En Windows tambien podes usar `iniciar-bot.bat` despues de crear `.venv` e instalar dependencias.
+
+## Configuracion `.env`
+
+El archivo `.env` no debe subirse a GitHub. Usa `.env.example` como plantilla.
+
+Ejemplo:
+
+```env
+TELEGRAM_BOT_TOKEN=pon_aqui_el_token_de_botfather
+OPENAI_API_KEY=pon_aqui_tu_api_key_de_openai
+OPENAI_MODEL=gpt-4o-mini
+OPENAI_TRANSCRIPTION_MODEL=gpt-4o-mini-transcribe
+DATABASE_PATH=data/expenses.sqlite3
+EXTRACTION_ENGINE=openai
+FALLBACK_TO_LOCAL_OCR=false
+OCR_LANG=spa
+TESSDATA_DIR=
+VOSK_MODEL_PATH=
+TESSERACT_CMD=
+```
+
+Variables principales:
+
+- `TELEGRAM_BOT_TOKEN`: token del bot de Telegram. Se obtiene creando un bot con BotFather.
 - `OPENAI_API_KEY`: API key de OpenAI.
-- `OPENAI_MODEL`: modelo para texto e imagenes. Valor sugerido: `gpt-4o-mini`.
-- `OPENAI_TRANSCRIPTION_MODEL`: modelo para audio. Valor sugerido: `gpt-4o-mini-transcribe`.
-- `DATABASE_PATH`: ruta de SQLite. Valor por defecto: `data/expenses.sqlite3`.
+- `OPENAI_MODEL`: modelo usado para texto e imagenes. Valor recomendado: `gpt-4o-mini`.
+- `OPENAI_TRANSCRIPTION_MODEL`: modelo usado para audios. Valor recomendado: `gpt-4o-mini-transcribe`.
+- `DATABASE_PATH`: ruta local de la base SQLite. Valor recomendado: `data/expenses.sqlite3`.
 
-## Flujo de uso
+Variables heredadas/opcionales:
 
-### Texto
+- `EXTRACTION_ENGINE`
+- `FALLBACK_TO_LOCAL_OCR`
+- `OCR_LANG`
+- `TESSDATA_DIR`
+- `VOSK_MODEL_PATH`
+- `TESSERACT_CMD`
 
-El bot acepta texto libre y formato estructurado. Si faltan datos, pide solo lo necesario antes de guardar.
+Estas variables no son necesarias para el flujo actual. El extractor principal del proyecto es OpenAI.
 
-Ejemplo estructurado:
+## Como conseguir las credenciales
+
+### Telegram
+
+1. Abri Telegram y busca `@BotFather`.
+2. Ejecuta `/newbot`.
+3. Elegi un nombre y usuario para el bot.
+4. Copia el token generado.
+5. Pegalo en `.env` como `TELEGRAM_BOT_TOKEN`.
+
+### OpenAI
+
+1. Entra a la plataforma de OpenAI.
+2. Crea una API key.
+3. Copiala en `.env` como `OPENAI_API_KEY`.
+
+Nunca publiques estos valores en GitHub.
+
+## Formato sugerido
+
+El bot acepta texto libre, pero tambien podes usar este formato:
 
 ```text
-responsable Juan, fecha 24/04/2026, importe 7800, categoria hogar, moneda ARS
+Responsable: Matias
+Fecha: 30/04/2026
+Importe: 6300
+Categoria: Supermercado
+Nota:
 ```
 
-Tambien permite editar el gasto activo o el ultimo gasto con mensajes como:
+Tambien acepta mensajes mas simples, por ejemplo:
 
 ```text
-fecha 24/04/2026
-importe 7800
-categoria hogar
-moneda ARS
-nota compra limpieza
+supermercado 6300 hoy
 ```
 
-### Fotos
-
-El bot guarda la imagen en `data/media/photos/` y la analiza con OpenAI. Si faltan datos o la confianza no alcanza, queda un gasto pendiente y pide confirmacion o correcciones.
-
-### Audios
-
-El bot guarda el audio en `data/media/voices/`, lo transcribe con OpenAI y procesa la transcripcion como texto.
-
-## Confirmacion
-
-Cuando hay un gasto pendiente, se puede responder:
-
-- `confirmar`: guarda el gasto pendiente.
-- `cancelar`: descarta el gasto pendiente.
-- Correcciones campo-valor, por ejemplo `importe 9500` o `fecha 25/04/2026`.
+Si falta algun dato, el bot lo pide antes de guardar.
 
 ## Comandos
 
-- `/start`: inicia el bot.
+- `/start`: inicia el bot y muestra el formato sugerido.
 - `/help`: muestra ayuda.
 - `/status`: muestra estado del servicio.
 - `/health`: alias de `/status`.
@@ -92,18 +157,55 @@ Cuando hay un gasto pendiente, se puede responder:
 - `/show #id`: muestra los datos del gasto.
 - `/last`: muestra el ultimo gasto.
 - `/edit #id`: selecciona un gasto para edicion.
+- `/done`: sale del modo edicion.
 - `/delete #id`: elimina un gasto.
 - `/deleteall`: elimina todos los gastos guardados, con confirmacion obligatoria.
 - `/today`: resumen de gastos de hoy.
-- `/month`: Resumen del mes actual y generacion de Excel.
-- `/month MM-AAAA`: Resumen del mes indicado y generacion de Excel. Ej: `/month 04-2026`.
-- `/month last`: Resumen del ultimo mes y generacion de Excel.
+- `/month`: resumen del mes actual y generacion de Excel.
+- `/month MM-AAAA`: resumen del mes indicado y generacion de Excel. Ejemplo: `/month 04-2026`.
+- `/month last`: resumen del ultimo mes y generacion de Excel.
 - `/list`: lista los ultimos gastos.
 - `/stats`: muestra conteo y total.
 
+## Edicion de gastos
+
+Para editar un gasto:
+
+```text
+/edit #3
+```
+
+Luego podes enviar campos sueltos:
+
+```text
+Responsable: Matias
+```
+
+```text
+Importe: 6300
+```
+
+O una instruccion libre:
+
+```text
+cambia el importe a 6300
+```
+
+Para salir del modo edicion:
+
+```text
+cancelar
+```
+
+o
+
+```text
+/done
+```
+
 ## Exportacion mensual
 
-El comando `/month` mantiene el resumen en Telegram y, si hay gastos en el mes solicitado, adjunta un archivo Excel.
+El comando `/month` muestra el resumen mensual en Telegram y, si hay gastos cargados, genera un archivo Excel.
 
 Ejemplos:
 
@@ -113,7 +215,7 @@ Ejemplos:
 /month 04-2026
 ```
 
-El archivo queda guardado en:
+El archivo se guarda localmente en:
 
 ```text
 data/exports/gastos_aaaa_mm.xlsx
@@ -121,17 +223,28 @@ data/exports/gastos_aaaa_mm.xlsx
 
 El Excel incluye detalle de gastos, total general, cantidad de registros y totales por categoria.
 
+## Privacidad y datos locales
+
+Este proyecto guarda datos localmente. No subas al repositorio:
+
+- `.env`
+- `data/`
+- base SQLite
+- fotos de tickets
+- audios
+- exports `.xlsx`
+- logs personales
+
+El repositorio incluye `.gitignore` para evitar subir esos archivos por accidente.
+
 ## Tests
 
-Los tests minimos cubren persistencia, parseo de entradas estructuradas, confirmacion de gastos pendientes, edicion manual y formato de resumen.
-
-Para ejecutarlos:
+Para ejecutar tests:
 
 ```powershell
-pip install -e .[dev]
 python -m pytest
 ```
 
-## Fallback local
+## Licencia
 
-Decision actual: no implementar fallback local todavia. El proyecto queda cerrado primero con OpenAI como extractor principal. Si mas adelante se necesita operacion sin internet o menor dependencia externa, se puede agregar OCR/transcripcion local como mejora separada.
+Este proyecto esta publicado bajo licencia MIT. Ver `LICENSE`.
