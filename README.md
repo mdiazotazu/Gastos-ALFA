@@ -82,12 +82,6 @@ OPENAI_API_KEY=pon_aqui_tu_api_key_de_openai
 OPENAI_MODEL=gpt-4o-mini
 OPENAI_TRANSCRIPTION_MODEL=gpt-4o-mini-transcribe
 DATABASE_PATH=data/expenses.sqlite3
-EXTRACTION_ENGINE=openai
-FALLBACK_TO_LOCAL_OCR=false
-OCR_LANG=spa
-TESSDATA_DIR=
-VOSK_MODEL_PATH=
-TESSERACT_CMD=
 ```
 
 Variables principales:
@@ -98,16 +92,7 @@ Variables principales:
 - `OPENAI_TRANSCRIPTION_MODEL`: modelo usado para audios. Valor recomendado: `gpt-4o-mini-transcribe`.
 - `DATABASE_PATH`: ruta local de la base SQLite. Valor recomendado: `data/expenses.sqlite3`.
 
-Variables heredadas/opcionales:
-
-- `EXTRACTION_ENGINE`
-- `FALLBACK_TO_LOCAL_OCR`
-- `OCR_LANG`
-- `TESSDATA_DIR`
-- `VOSK_MODEL_PATH`
-- `TESSERACT_CMD`
-
-Estas variables no son necesarias para el flujo actual. El extractor principal del proyecto es OpenAI.
+El extractor principal del proyecto es OpenAI. Variables de OCR local o modelos offline no son necesarias para esta version.
 
 ## Como conseguir las credenciales
 
