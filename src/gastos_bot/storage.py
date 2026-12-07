@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +9,19 @@ from .models import ExpenseDraft
 
 
 class ExpenseStore:
+    keeps_local_media = True
+
+    @property
+    def media_dir(self) -> Path:
+        return self.database_path.parent / "media"
+
+    @property
+    def export_dir(self) -> Path:
+        return self.database_path.parent / "exports"
+
+    def describe(self) -> str:
+        return str(self.database_path)
+
     def __init__(self, database_path: Path) -> None:
         self.database_path = database_path
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
@@ -64,7 +77,7 @@ class ExpenseStore:
                     draft.source_type,
                     draft.media_path,
                     draft.extracted_text,
-                    datetime.utcnow().isoformat(timespec="seconds"),
+                    datetime.now(timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds"),
                 ),
             )
             conn.commit()
@@ -181,3 +194,12 @@ class ExpenseStore:
             total = conn.execute("SELECT COUNT(*) AS value FROM expenses").fetchone()["value"]
             total_amount = conn.execute("SELECT COALESCE(SUM(amount), 0) AS value FROM expenses").fetchone()["value"]
             return {"count": int(total), "amount": float(total_amount)}
+
+
+def build_store(settings):
+    """Supabase si esta configurado; si no, SQLite local."""
+    if settings.uses_supabase:
+        from .supabase_store import SupabaseClient, SupabaseExpenseStore
+
+        return SupabaseExpenseStore(SupabaseClient(settings.supabase_url, settings.supabase_key))
+    return ExpenseStore(settings.database_path)

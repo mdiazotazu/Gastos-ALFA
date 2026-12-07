@@ -17,7 +17,7 @@ from telegram.error import TimedOut
 from telegram.ext import Application, ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
 
 from .category import normalize_category
-from .config import Settings
+from .config import Settings, today_local
 from .exporting import build_month_xlsx
 from .openai_extractor import OpenAIExtractionError, extract_edit_fields_from_text, extract_expense_from_image, extract_expense_from_text
 from .models import ExpenseDraft
@@ -27,9 +27,14 @@ from .transcription import transcribe_audio_openai
 
 logger = logging.getLogger(__name__)
 
+TELEGRAM_FILE_PREFIX = "tg:"
 
-def build_application(settings: Settings, store: ExpenseStore) -> Application:
-    application = ApplicationBuilder().token(settings.telegram_bot_token).build()
+
+def build_application(settings: Settings, store: ExpenseStore, persistence=None) -> Application:
+    builder = ApplicationBuilder().token(settings.telegram_bot_token)
+    if persistence is not None:
+        builder = builder.persistence(persistence)
+    application = builder.build()
 
     application.bot_data["settings"] = settings
     application.bot_data["store"] = store
@@ -93,7 +98,7 @@ async def health_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     settings: Settings = context.application.bot_data["settings"]
     store: ExpenseStore = context.application.bot_data["store"]
     status = ["OK"]
-    status.append(f"DB: {store.database_path}")
+    status.append(f"DB: {store.describe()}")
     status.append("OpenAI: configurado" if settings.openai_api_key else "OpenAI: no configurado")
     status.append(
         f"Audio: OpenAI ({settings.openai_transcription_model})"
@@ -140,12 +145,22 @@ async def search_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     context.user_data["active_expense_id"] = expense_id
-    media_path = Path(str(expense["media_path"]))
+    source_type = str(expense.get("source_type") or "").lower()
+    media_ref = str(expense["media_path"])
+    if media_ref.startswith(TELEGRAM_FILE_PREFIX):
+        file_id = media_ref[len(TELEGRAM_FILE_PREFIX):]
+        if source_type == "voice":
+            await update.message.reply_voice(voice=file_id, caption=f"Gasto #{expense_id}")
+        else:
+            await update.message.reply_photo(photo=file_id, caption=f"Gasto #{expense_id}")
+        await update.message.reply_text(format_expense_record(expense))
+        return
+
+    media_path = Path(media_ref)
     if not media_path.exists():
         await update.message.reply_text("El archivo guardado no existe en disco.")
         return
 
-    source_type = str(expense.get("source_type") or "").lower()
     if source_type == "voice":
         with media_path.open("rb") as file_handle:
             await update.message.reply_voice(voice=InputFile(file_handle, filename=media_path.name), caption=f"Gasto #{expense_id}")
@@ -253,7 +268,7 @@ async def delete_all_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 async def today_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     store: ExpenseStore = context.application.bot_data["store"]
-    today = date.today()
+    today = today_local()
     rows = store.list_expenses_for_day(today)
     await update.message.reply_text(format_summary("Gastos de hoy", today.strftime("%d/%m/%Y"), rows))
 
@@ -272,7 +287,7 @@ async def month_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not rows:
         return
 
-    export_path = build_month_xlsx(rows, store.database_path.parent / "exports", year, month)
+    export_path = build_month_xlsx(rows, store.export_dir, year, month)
     with export_path.open("rb") as file_handle:
         await update.message.reply_document(
             document=InputFile(file_handle, filename=export_path.name),
@@ -329,7 +344,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await update.message.reply_text(f"No pude analizar la foto con OpenAI: {exc}")
         return
 
-    pending = _candidate_from_openai_result(result, media_path, source_type="photo")
+    pending = _candidate_from_openai_result(result, _media_ref(store, media_path, photo.file_id), source_type="photo")
     if pending["needs_confirmation"] or pending["missing_fields"]:
         context.user_data["pending_expense"] = pending
         await update.message.reply_text(_format_missing_fields_message(pending))
@@ -394,7 +409,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         transcript,
         source_type="voice",
         extracted_text=transcript,
-        media_path=str(media_path),
+        media_path=_media_ref(store, media_path, voice.file_id),
     )
 
 
@@ -419,7 +434,7 @@ async def _handle_payload(
         await update.message.reply_text(f"No pude analizar el mensaje con OpenAI: {exc}")
         return
 
-    candidate = _candidate_from_openai_result(result, Path(media_path) if media_path else None, source_type=source_type)
+    candidate = _candidate_from_openai_result(result, media_path, source_type=source_type)
 
     pending = candidate
     detected_count = _count_detected_required_fields(pending)
@@ -443,9 +458,20 @@ async def _handle_payload(
 
 
 def _media_path(store: ExpenseStore, folder: str, filename: str) -> Path:
-    media_dir = store.database_path.parent / "media" / folder
+    media_dir = store.media_dir / folder
     media_dir.mkdir(parents=True, exist_ok=True)
     return media_dir / filename
+
+
+def _media_ref(store: ExpenseStore, local_path: Path, file_id: str) -> str:
+    """Referencia al medio que se guarda con el gasto.
+
+    Con disco permanente se guarda la ruta local. Sin disco (Vercel) se guarda
+    el file_id de Telegram, que permite reenviar el archivo sin almacenarlo.
+    """
+    if getattr(store, "keeps_local_media", True):
+        return str(local_path)
+    return f"{TELEGRAM_FILE_PREFIX}{file_id}"
 
 
 async def _download_telegram_file(
@@ -776,7 +802,7 @@ def _draft_from_pending_payload(pending: dict[str, Any]) -> ExpenseDraft:
 
     return ExpenseDraft(
         responsable=str(normalized.get("responsable") or "").strip(),
-        expense_date=_parse_iso_date(normalized.get("date")) or date.today(),
+        expense_date=_parse_iso_date(normalized.get("date")) or today_local(),
         amount=float(normalized["amount"]),
         category=_normalize_category(str(normalized.get("category") or "general")),
         currency=str(normalized.get("currency") or "ARS").upper(),
@@ -797,7 +823,7 @@ def _candidate_to_pending_payload(candidate) -> dict[str, Any]:
     return pending
 
 
-def _candidate_from_openai_result(result: dict[str, Any], media_path: Path | None, source_type: str) -> dict[str, Any]:
+def _candidate_from_openai_result(result: dict[str, Any], media_path: Path | str | None, source_type: str) -> dict[str, Any]:
     pending = {
         "responsable": result.get("responsable"),
         "date": result.get("date"),
@@ -1023,7 +1049,7 @@ def _extract_id_from_args(args: list[str]) -> int | None:
 
 def _resolve_month_argument(args: list[str], store: ExpenseStore) -> tuple[int, int] | None:
     if not args:
-        today = date.today()
+        today = today_local()
         return today.year, today.month
 
     raw = args[0].strip().lower()

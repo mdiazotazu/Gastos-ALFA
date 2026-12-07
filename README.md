@@ -94,6 +94,37 @@ Variables principales:
 
 El extractor principal del proyecto es OpenAI. Variables de OCR local o modelos offline no son necesarias para esta version.
 
+## Publicar en Vercel + Supabase
+
+El bot puede correr sin una computadora encendida: Vercel recibe los mensajes de Telegram (webhook) y Supabase guarda los gastos y el estado de la conversacion. Si `SUPABASE_URL` esta vacio, el bot sigue usando SQLite local.
+
+Diferencias con el modo local:
+
+- Las fotos y audios no se guardan en disco. Se guarda el identificador del archivo en Telegram, y `/search` lo reenvia desde ahi.
+- El Excel de `/month` se genera en el momento y se envia; no queda guardado.
+- El plan gratis de Supabase pausa el proyecto tras varios dias sin uso. Se reactiva desde el panel de Supabase.
+
+Pasos:
+
+1. Crea un proyecto en Supabase y ejecuta `supabase/migrations/20261207155500_init_gastos_bot.sql` en el SQL Editor.
+2. En Supabase, en Project Settings > API Keys, copia la **secret key** (`sb_secret_...`). No uses la publishable key: las tablas no tienen politicas publicas.
+3. Importa el repositorio en Vercel y carga estas variables de entorno:
+
+   - `TELEGRAM_BOT_TOKEN`
+   - `OPENAI_API_KEY`
+   - `SUPABASE_URL` (ejemplo: `https://xxxx.supabase.co`)
+   - `SUPABASE_SECRET_KEY`
+   - `TELEGRAM_WEBHOOK_SECRET` (texto largo al azar; solo letras, numeros, `_` y `-`)
+
+4. Despliega. Abri `https://tu-proyecto.vercel.app/api/webhook` en el navegador: debe responder `gastos-bot ok`.
+5. Con las mismas variables en tu `.env` local, conecta Telegram con Vercel:
+
+```powershell
+python -m gastos_bot.webhook_setup https://tu-proyecto.vercel.app
+```
+
+Mientras el webhook este activo, no ejecutes `gastos-bot` en modo local con el mismo token: Telegram no permite ambos a la vez.
+
 ## Como conseguir las credenciales
 
 ### Telegram
